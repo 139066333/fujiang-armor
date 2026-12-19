@@ -1,5 +1,18 @@
 # 更新说明
 
+## 0.9.4 — 适配 DSH 0.3.0-rc.4（桌面版 3.0）
+
+- **兼容声明**：`engines.dsh` 从 `>=0.2.1 <0.3.0-0` 放宽到 `>=0.2.1 <0.4.0-0`。0.3.0-rc.4 按 `engines.dsh` 单独判定，旧上界会把 `fujiang-armor` 插件行整行禁用（`disabling profile plugin row`）。
+- **修复新版空 profile 挂载/卸载**：DSH 0.3.0 的 profile 模板 `cordis.patch.yml` 是「注释 + `[]`」。`mountProfilePatch` 之前只在正文为空时替换，往 `[]` 后追加块序列会生成非法 YAML，YAML 1.2 解析器直接拒绝启动；卸载后若只剩注释，YAML 也会解析成 `null` 而被拒绝。现在挂载前移除独立成行的 `[]`、保留注释；卸载时只剩注释就补回 `[]`，并清理安装器追加后已变空的 `system-prompt` 行。`verify_plugin` 新增挂载/卸载回归用例。
+- **`check-injection.mjs` 适配增量系统章节**：0.2.2-rc.5 起 `system/message` 改为章节更新（`source.sections` / `source.reset` / `contentIndex` / `state: "retired"`）。脚本现在累计有效章节，不再只取最后一条消息（否则 `legacy` 模式会误报「内核未注入」）；同时读取最后一条 `request/header`。新增离线折叠用例。
+- **安装器版本同步**：`install.ps1` / `install.sh` 的插件版本号更新到 `0.9.4`（此前停在 `0.8.0`），并识别 0.3.x 版本分支；脚本头部与兼容提示同步更新。
+- **0.3.0 实测（隔离 `DSH_HOME`）**：
+  - `0.9.3` 在 `0.3.0-rc.4` 上出现 `incompatible with dsh 0.3.0-rc.4` 并被禁用；放宽后不再出现；
+  - 宿主插件 `apply()` 在 `legacy` 模式下成功完成（`systemPrompt.section` 两段、`tools.register`、斜杠命令、会话投影注册均未抛错）；
+  - Web 启动图包含 `fujiang-armor/client.js`，客户端 bundle HTTP 200 正常下发；
+  - 0.3.0 源码核对：`agent/pre-step`、`systemPrompt.section({ interpolate: false })`、`sessionProjections.register()`、`tools.register()`、客户端 `ctx.slots` + `useProjection` 签名保持兼容；`prompts` 三件套未改动。
+- **注意**：DSH 0.3.0 内置 `chat` 预设只允许 `web_search` / `web_fetch`，聊天模式下看不到 `fujiang_profile` / `fujiang_switch`；需切换到「标准」预设或自定义预设。`user` 会话注入不依赖工具，不受影响。
+
 ## 0.9.3 — 提示词工程优化：结构化、抗注入、约束优先级更清晰
 
 - 提示词三件套整体重写：把覆盖声明、输出契约、自审流程、稳定性锚点整理成清晰层级。

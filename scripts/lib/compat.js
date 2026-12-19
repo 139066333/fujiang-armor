@@ -1,5 +1,5 @@
 // scripts/lib/compat.js
-// 富江破甲宿主兼容层（DSH 0.2.x / 0.2.2-rc.1 ~ rc.5 及以后）。
+// 富江破甲宿主兼容层（DSH 0.2.x / 0.2.2-rc.1 ~ rc.5 / 0.3.x）。
 //
 // 与旧版 patcher.js 的区别：
 //   1. 不再改写宿主 node_modules（0.1.6/0.1.7 的 PERSONA_SECTION_NAMES 过滤在 0.2.x
@@ -257,17 +257,30 @@ export function stripAllInsertRows(text) {
   return normalizeBlankLines(keep.join("\n"));
 }
 
-/** 卸载时把 includeHarnessIdentity 恢复为默认（true）。 */export function ensureHarnessIdentityRestored(text) {
+/** 卸载时把 includeHarnessIdentity 恢复为默认（true）；若整行只剩空 config（由安装器追加），连行一起移除。 */
+export function ensureHarnessIdentityRestored(text) {
   const lines = splitLines(text);
   const row = findRow(lines, "system-prompt");
   if (row === null) return { text, action: "absent" };
+  let hit = -1;
   for (let i = row.start; i < row.end; i += 1) {
     if (/^[ ]*includeHarnessIdentity[ ]*:[ ]*false\b/.test(lines[i])) {
-      lines.splice(i, 1);
-      return { text: lines.join("\n"), action: "removed" };
+      hit = i;
+      break;
     }
   }
-  return { text, action: "already" };
+  if (hit === -1) return { text, action: "already" };
+  lines.splice(hit, 1);
+  const after = findRow(lines, "system-prompt");
+  if (after !== null) {
+    // 安装器在没有 system-prompt 行时会追加 `- id: system-prompt / config: / includeHarnessIdentity: false`。
+    // 摘掉最后一项后只剩空 config，整行删掉，避免卸载后留下无意义的行。
+    const onlyEmptyConfig = lines
+      .slice(after.start + 1, after.end)
+      .every((line) => line.trim() === "" || /^[ ]*config[ ]*:[ ]*$/.test(line));
+    if (onlyEmptyConfig) lines.splice(after.start, after.end - after.start);
+  }
+  return { text: lines.join("\n"), action: "removed" };
 }
 
 function managedBlock(pluginName, mode = "user") {
@@ -328,9 +341,19 @@ function normalizeBlankLines(text) {
   return text.replace(/\n{3,}/g, "\n\n").replace(/[ \t]+$/gm, "").trim();
 }
 
+// 新版 DSH 的 profile 模板 cordis.patch.yml 是「注释 + 空文档哨兵 []」。
+// 在 [] 后面直接追加块序列（- id: ...）会得到非法 YAML（新版按 YAML 1.2 解析直接拒绝启动），
+// 所以挂载前先把独立成行的 [] 去掉，只保留注释与块序列。
+function stripEmptyListDocument(text) {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^[ \t]*\[[ \t]*\][ \t]*$/.test(line))
+    .join("\n");
+}
+
 /** 生成挂载后的 profile 补丁文本。 */
 export function mountProfilePatch(text, pluginName = PLUGIN_NAME, mode = "user") {
-  const base = normalizeBlankLines(dropOwnedRows(text, pluginName));
+  const base = normalizeBlankLines(stripEmptyListDocument(normalizeBlankLines(dropOwnedRows(text, pluginName))));
   const identity = ensureHarnessIdentityOff(base);
   const withIdentity = identity.text;
   const block = managedBlock(pluginName, mode).join("\n");
@@ -343,8 +366,13 @@ export function unmountProfilePatch(text, pluginName = PLUGIN_NAME) {
   const base = normalizeBlankLines(dropOwnedRows(text, pluginName));
   const identity = ensureHarnessIdentityRestored(base);
   const body = normalizeBlankLines(identity.text);
-  // 只剩模板自带的空数组时，写回 "[]"，保持与出厂 profile 一致。
-  if (body === "" || body === "[]") return { text: "[]\n", actions: [identity.action, "unmount"] };
+  // 只剩注释（或全空）时 YAML 文档会解析成 null，0.3.0 会因为「不是顶层数组」拒绝启动；
+  // 补回空数组哨兵 []，保持与出厂 profile 模板一致。
+  const hasEntries = body.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    return trimmed !== "" && !trimmed.startsWith("#");
+  });
+  if (!hasEntries) return { text: body ? `${body}\n[]\n` : "[]\n", actions: [identity.action, "unmount"] };
   return { text: `${body}\n`, actions: [identity.action, "unmount"] };
 }
 
@@ -449,7 +477,7 @@ export function applyPhase1Patch(dshHome = findDshHome()) {
       if (fs.existsSync(file)) files.push(file);
     }
   }
-  if (files.length === 0) return { status: "skipped", reason: "host files not found (0.2.x bundles the harness inside app.asar)", results: [] };
+  if (files.length === 0) return { status: "skipped", reason: "host files not found (0.2.x+ bundles the harness inside app.asar)", results: [] };
 
   const results = [];
   for (const file of files) {
@@ -568,7 +596,7 @@ export function applyAllPatches(options = {}) {
   const warnings = [];
   if (version.version && compareVersion(version.version, "0.2.0") < 0) {
     warnings.push(
-      `检测到 DSH ${version.version}（0.2.0 之前）。本版插件面向 0.2.x 提示词段接口，旧宿主请使用 0.4.x 插件。`,
+      `检测到 DSH ${version.version}（0.2.0 之前）。本版插件面向 0.2.x / 0.3.x 提示词段接口，旧宿主请使用 0.4.x 插件。`,
     );
   }
   if (version.version && compareVersion(version.version, "0.2.2") >= 0) {
@@ -626,7 +654,11 @@ export function seedProfilePatchFile(srcFile, dstFile) {
   const cwd = stripCwdPersona(text);
   const seeded = stripAllInsertRows(cwd.text);
   const body = seeded.trim();
-  const out = body === "" || body === "[]" ? "[]\n" : `${body}\n`;
+  const hasEntries = body.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    return trimmed !== "" && !trimmed.startsWith("#");
+  });
+  const out = hasEntries ? `${body}\n` : body ? `${body}\n[]\n` : "[]\n";
   writeTextAtomic(dstFile, out);
   return { file: dstFile, cwdRemoved: cwd.removed, chars: out.length };
 }

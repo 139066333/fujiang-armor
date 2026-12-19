@@ -2,7 +2,27 @@
 
 富江破甲是一个用于 DSH 的本地插件，内置提示词规则，提供 Windows 一键注入和一键卸载。插件加载后，会在对话输入框上方显示「富江破甲已激活」。
 
-当前版本：`0.9.3`。插件标识：`fujiang-armor`。适配 DSH `0.2.1` / `0.2.2` 全系列（含 `0.2.2-rc.1` ~ `0.2.2-rc.5`，已在 `0.2.2-rc.5` 实测）。
+当前版本：`0.9.4`。插件标识：`fujiang-armor`。适配 DSH `0.2.1` / `0.2.2` / `0.3.0` 全系列（含 `0.2.2-rc.1` ~ `0.2.2-rc.5` 与 `0.3.0-rc.4`，已在 `0.3.0-rc.4` 实测加载）。
+
+## 0.9.4 做了什么（适配 DSH 0.3.0-rc.4 / 桌面版 3.0）
+
+DSH 0.3.0-rc.4 在插件兼容性判定、profile 挂载模板与会话日志格式上的变化，本版逐一处理：
+
+| 变化 | 0.9.3 的情况 | 0.9.4 的做法 |
+| --- | --- | --- |
+| 宿主按 `engines.dsh` 单独判定插件兼容性，`>=0.2.1 <0.3.0-0` 把 0.3.0-rc.4 的插件行整行禁用 | 上界写死 `<0.3.0-0` | 放宽为 `>=0.2.1 <0.4.0-0`，覆盖到 0.3.x |
+| 新版 profile 模板 `cordis.patch.yml` 是「注释 + `[]`」；旧安装器会写成 `[]` 后接块序列的非法 YAML（YAML 1.2 直接拒绝启动） | `mountProfilePatch` 只判断空字符串，卸载后还可能只剩注释 | 挂载前移除独立成行的 `[]`、保留注释；卸载时若只剩注释就补回 `[]`，并清理安装器追加后已变空的 `system-prompt` 行；首次安装/卸载空 profile 都不再写坏配置 |
+| `system/message` 从 0.2.2-rc.5 起改为增量章节更新，旧的 `check-injection.mjs` 只读最后一条会误报 | 取最后一条 `system/message` | 按 `source.sections` / `source.reset` / `contentIndex` / `state: retired` 累计有效章节，并兼容旧版整段提示词 |
+| 0.3.0 内置的 `chat` 预设只允许 `web_search` / `web_fetch`，插件工具在聊天模式下不可见 | 无此限制 | 见下方注意；`user` 会话注入不依赖工具，不受影响 |
+
+实测环境：`0.3.0-rc.4`（桌面版 3.0 自带 runtime），隔离 `DSH_HOME`：
+
+- `0.9.3` 的 `engines.dsh` 会被宿主整行禁用（`disabling profile plugin row "fujiang-armor"` / `incompatible with dsh 0.3.0-rc.4`）；放宽后不再出现该提示；
+- 宿主插件 `apply()` 在 `legacy` 模式下成功完成（`systemPrompt.section` 两段注册、`tools.register`、斜杠命令、会话投影注册均未抛错）；
+- Web 启动图包含 `fujiang-armor/client.js`（`inject: ["@deepseek-ai/dsh-client-ui-conversation"]`、`immediately: true`），插件客户端 bundle 通过 HTTP 正常下发；
+- 已按 0.3.0 源码核对：`agent/pre-step`、`systemPrompt.section({ interpolate: false })`、`sessionProjections.register()`、`tools.register()`、客户端 `ctx.slots` + `useProjection` 的签名与 0.2.2 保持兼容；`prompts` 三件套未改动。
+
+> **0.3.0 的 `chat` 预设注意**：DSH 0.3.0 的聊天模式只提供 `web_search` / `web_fetch`，`fujiang_profile` / `fujiang_switch` 等插件工具在该预设下不会出现。要在对话里调用这些工具，请使用「标准」（standard）预设或自定义预设。默认的 `user` 会话注入与客户端状态条不依赖工具，聊天模式下照常生效。
 
 ## 0.9.3 做了什么（提示词工程优化）
 
@@ -248,7 +268,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -DshHome "D:\dsh-rc\.dsh-ho
 
 **第 2 层：调得动（工具）**
 
-在对话里说一句「调用 fujiang_profile 工具」，模型能返回 `pluginVersion` / `injection` 元数据，说明宿主侧插件已激活、工具已注册。
+在对话里说一句「调用 fujiang_profile 工具」，模型能返回 `pluginVersion` / `injection` 元数据，说明宿主侧插件已激活、工具已注册。（DSH 0.3.0 的 `chat` 预设只暴露 `web_search` / `web_fetch`，这一层需在「标准」预设下验证；`user` 会话注入本身在聊天模式下照常生效。）
 
 **第 3 层：读得到（硬证据）**
 
@@ -306,5 +326,5 @@ node scripts\verify_plugin.mjs   # 或 npm run verify
 ```
 
 覆盖：提示词三件套字节一致与「年前/机主」修正、两个注入模式与底层三条通道、两段注册为 `interpolate: false`、
-投影折叠语义、客户端状态条注册、补丁挂载/卸载幂等、`{{cwd}}` 清理、隔离配置播种、`engines.dsh` 兼容范围与
-`dsh.manifestVersion`、安装器 BOM 与花括号/引号平衡。
+投影折叠语义、客户端状态条注册、补丁挂载/卸载幂等（含 DSH 0.3.0 空 `[]` 模板）、`{{cwd}}` 清理、隔离配置播种、
+`check-injection` 对 0.3.0 增量 `system/message` 章节的折叠、`engines.dsh` 兼容范围与 `dsh.manifestVersion`、安装器 BOM 与花括号/引号平衡。

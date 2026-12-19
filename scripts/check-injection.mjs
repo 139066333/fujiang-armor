@@ -15,6 +15,7 @@
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
@@ -127,6 +128,46 @@ function textOfEventData(data) {
   return "";
 }
 
+// DSH 0.2.2-rc.5 起（0.3.x 同），system/message 改为「章节更新」而非完整提示词：
+//   message.source.sections 列出本次 active/retired 的章节，正文按 contentIndex 指向 message.content；
+//   source.reset 清空此前累计的章节；没有 source.sections 的旧式消息仍是整段提示词。
+// 旧实现只取最后一条 system/message，会把一次小的章节更新误当成整个系统提示词而漏掉内核。
+export function effectiveSystemText(systemEvents) {
+  const sections = new Map();
+  let legacyText = "";
+  let sectionMode = false;
+  for (const event of systemEvents) {
+    const message = event?.data?.message;
+    const source = message && message.source;
+    if (!message || !source || !Array.isArray(source.sections)) {
+      sections.clear();
+      legacyText = textOfMessage(message);
+      sectionMode = false;
+      continue;
+    }
+    sectionMode = true;
+    if (source.reset) sections.clear();
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const section of source.sections) {
+      if (!section || typeof section.name !== "string") continue;
+      if (section.state === "retired") {
+        sections.delete(section.name);
+        continue;
+      }
+      const block = content[section.contentIndex];
+      sections.set(section.name, {
+        order: typeof section.order === "number" ? section.order : 0,
+        text: block && block.type === "text" && typeof block.text === "string" ? block.text : "",
+      });
+    }
+  }
+  if (!sectionMode) return legacyText;
+  return [...sections.entries()]
+    .sort(([nameA, a], [nameB, b]) => a.order - b.order || (nameA < nameB ? -1 : nameA > nameB ? 1 : 0))
+    .map(([, section]) => section.text)
+    .join("\n\n");
+}
+
 function sourceKindOf(data) {
   return data && data.source && typeof data.source.kind === "string" ? data.source.kind : null;
 }
@@ -135,17 +176,16 @@ function inspect(entry) {
   const events = readSessionLog(entry.file);
   const header = events.find((e) => e.type === "session");
   const systemEvents = events.filter((e) => e.type === "system/message");
-  // 只取最后一条：热重载（换注入模式）后日志里会同时留着旧、新两条 system/message，
-  // 拼起来看会把「旧模式留下的内核」当成当前生效的通道。
-  const latestSystem = systemEvents[systemEvents.length - 1];
-  const systemText = latestSystem ? textOfEventData(latestSystem?.data) : "";
+  // 累计所有 system/message 的章节更新（兼容旧版整段提示词）。
+  const systemText = effectiveSystemText(systemEvents);
   // 0.6.0 起内核也可以走 user 通道，因此判定要同时看 system 与 user 两侧。
   // 0.8.0 起 user 通道改为追加一条带 source 的注入消息（不改写用户原文）。
   const userEvents = events.filter((e) => e.type === "user/message");
   const userText = userEvents.map((e) => textOfEventData(e?.data)).join("\n\n");
   const combinedText = `${systemText}\n\n${userText}`;
   const armorMessages = userEvents.filter((e) => sourceKindOf(e?.data) === ARMOR_SOURCE_KIND).length;
-  const requestHeader = events.find((e) => e.type === "request/header");
+  const requestHeaders = events.filter((e) => e.type === "request/header");
+  const requestHeader = requestHeaders[requestHeaders.length - 1];
   const tools = Array.isArray(requestHeader?.data?.header?.tools)
     ? requestHeader.data.header.tools.map((tool) => tool?.name).filter(Boolean)
     : [];
@@ -251,6 +291,9 @@ function printHuman(report) {
   return ok;
 }
 
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
 const args = parseArgs(process.argv.slice(2));
 const home = resolveHome(args.home);
 const logs = listSessionLogs(home);
@@ -303,3 +346,4 @@ if (args.json) {
   process.exit(report.systemMessages > 0 && report.kernelInjected ? 0 : 1);
 }
 process.exit(printHuman(report) ? 0 : 1);
+}

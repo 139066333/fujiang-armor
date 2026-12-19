@@ -259,10 +259,10 @@ test("server, manifest, and client use the same plugin identity", () => {
 });
 
 test("manifest declares the verified DSH compatibility range", () => {
-  // 0.7.1 起按 rc.5 的规则显式声明兼容范围：engines.dsh 单独决定结论，
-  // 宿主用 semver.satisfies(..., { includePrerelease: true }) 求值。
-  // 上界写成 <0.3.0-0，连 0.3.0 的预发布版一起排除。
-  assert.equal(pkg.engines.dsh, ">=0.2.1 <0.3.0-0");
+  // 显式声明兼容范围：engines.dsh 单独决定结论，
+  // 宿主用 semver.satisfies(runtimeVersion, range, { includePrerelease: true }) 求值。
+  // 0.9.4 起把上界放宽到 <0.4.0-0，纳入 DSH 0.3.0 全系列（含 0.3.0-rc.4）。
+  assert.equal(pkg.engines.dsh, ">=0.2.1 <0.4.0-0");
   assert.equal(pkg.dsh.manifestVersion, 1);
 });
 
@@ -470,6 +470,17 @@ test("compat layer mounts and unmounts the profile patch idempotently", async ()
   assert.match(mounted.text, /injectionMode: user/);
   assert.ok(!mounted.text.includes("injectionChannel:"));
   assert.ok(!mounted.text.includes("{{cwd}}"));
+  // DSH 0.3.0 的 profile 模板是「注释 + []」：挂载后不能再残留独立的 [] 行，
+  // 否则 YAML 1.2 解析器会因 [] 与块序列混写直接拒绝启动。
+  const freshTemplate = "# profile patch layer\n[]\n";
+  const freshMounted = compat.mountProfilePatch(freshTemplate, "fujiang-armor");
+  assert.ok(!freshMounted.text.split(/\r?\n/).some((line) => line.trim() === "[]"), "空文档哨兵 [] 必须被移除");
+  assert.match(freshMounted.text, /# profile patch layer/);
+  assert.match(freshMounted.text, /- id: system-prompt/);
+  const freshUnmounted = compat.unmountProfilePatch(freshMounted.text, "fujiang-armor");
+  assert.ok(!freshUnmounted.text.includes("system-prompt"), "卸载后不应残留空的 system-prompt 补丁行");
+  assert.match(freshUnmounted.text, /^\[\]$/m, "只剩注释时必须补回 []，否则 0.3.0 拒绝启动");
+  assert.match(freshUnmounted.text, /# profile patch layer/);
 
   const again = compat.mountProfilePatch(mounted.text, "fujiang-armor");
   assert.equal(again.text, mounted.text, "重复安装必须幂等");
@@ -544,4 +555,40 @@ test("compat layer drops third-party mounts when seeding an isolated profile", a
   assert.ok(seeded.includes("llm-pi-ai"));
   assert.ok(!seeded.includes("dsh-purge"));
   assert.ok(!seeded.includes("fujiang-armor"));
+});
+
+test("check-injection folds DSH 0.2.2-rc.5+ / 0.3.x section-update system/message events", async () => {
+  const { effectiveSystemText } = await import("../scripts/check-injection.mjs");
+  const whole = {
+    data: { message: { content: [{ type: "text", text: "legacy full prompt" }], source: { kind: "system-prompt" } } },
+  };
+  assert.equal(effectiveSystemText([whole]), "legacy full prompt");
+
+  const sectionEvent = (content, sections, extra = {}) => ({
+    data: { message: { content, source: { kind: "system-prompt", sections, ...extra } } },
+  });
+  const initial = sectionEvent(
+    [{ type: "text", text: "kernel" }, { type: "text", text: "notes v1" }],
+    [
+      { name: "fujiang", order: 100, state: "active", contentIndex: 0 },
+      { name: "notes", order: 200, state: "active", contentIndex: 1 },
+    ],
+  );
+  assert.equal(effectiveSystemText([initial]), "kernel\n\nnotes v1");
+
+  const update = sectionEvent(
+    [{ type: "text", text: "notes v2" }],
+    [{ name: "notes", order: 200, state: "active", contentIndex: 0 }],
+  );
+  assert.equal(effectiveSystemText([initial, update]), "kernel\n\nnotes v2");
+
+  const retire = sectionEvent([], [{ name: "notes", state: "retired" }]);
+  assert.equal(effectiveSystemText([initial, update, retire]), "kernel");
+
+  const reset = sectionEvent(
+    [{ type: "text", text: "rebuilt" }],
+    [{ name: "base", order: 1, state: "active", contentIndex: 0 }],
+    { reset: true },
+  );
+  assert.equal(effectiveSystemText([initial, update, retire, reset]), "rebuilt");
 });
